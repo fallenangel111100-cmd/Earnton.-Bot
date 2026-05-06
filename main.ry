@@ -1,0 +1,182 @@
+import sqlite3, asyncio, datetime, random
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.filters import Command
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.context import FSMContext
+
+# --- KONFIGURASIÝA ---
+TOKEN = "8743318690:AAF1P4Fe5OnBol3d8RIe4fQw-itQI_3l0ss" 
+ADMIN_ID = 7457978368 
+ADMIN_USER = "@lehdgr"
+CHANNELS = ["@earntonbycompleting"]
+
+bot = Bot(token=TOKEN)
+dp = Dispatcher()
+
+class WithdrawState(StatesGroup):
+    waiting_for_address = State()
+    waiting_for_amount = State()
+
+# --- DATABASE ---
+def init_db():
+    conn = sqlite3.connect("earnton_final_v2.db")
+    cur = conn.cursor()
+    cur.execute('''CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY, username TEXT, coins REAL DEFAULT 0.0,
+        ton_balance REAL DEFAULT 0.0, is_vip INTEGER DEFAULT 0, 
+        refs INTEGER DEFAULT 0, tasks INTEGER DEFAULT 0,
+        last_bonus TEXT, streak INTEGER DEFAULT 0, lang TEXT DEFAULT 'en'
+    )''')
+    conn.commit()
+    conn.close()
+
+init_db()
+
+def get_u(uid, uname="None"):
+    conn = sqlite3.connect("earnton_final_v2.db")
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM users WHERE id=?", (uid,))
+    u = cur.fetchone()
+    if not u:
+        cur.execute("INSERT INTO users (id, username) VALUES (?,?)", (uid, uname))
+        conn.commit()
+        u = (uid, uname, 0.0, 0.0, 0, 0, 0, None, 0, 'en')
+    conn.close()
+    return u
+
+def upd(uid, col, val):
+    conn = sqlite3.connect("earnton_final_v2.db")
+    cur = conn.cursor()
+    cur.execute(f"UPDATE users SET {col}=? WHERE id=?", (val, uid))
+    conn.commit()
+    conn.close()
+
+# --- KEYBOARDS ---
+def main_kb(l):
+    kb = [
+        [InlineKeyboardButton(text="Tasks ✅ (+100 Coins)", callback_data="tasks"), InlineKeyboardButton(text="Wallet 💰", callback_data="wallet")],
+        [InlineKeyboardButton(text="Lucky Spin 🎡", callback_data="spin"), InlineKeyboardButton(text="Daily Bonus 🎁", callback_data="daily")],
+        [InlineKeyboardButton(text="Exchange 🔄 (Coins to TON)", callback_data="exchange")],
+        [InlineKeyboardButton(text="Referrals 👥", callback_data="refs")],
+        [InlineKeyboardButton(text="Language 🇺🇸🇷🇺", callback_data="lang")]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+# --- HANDLERS ---
+@dp.message(Command("start"))
+async def cmd_start(m: types.Message):
+    u = get_u(m.from_user.id, m.from_user.username)
+    # Referal logic
+    args = m.text.split()
+    if len(args) > 1 and args[1].isdigit():
+        ref_id = int(args[1])
+        if ref_id != m.from_user.id:
+            inviter = get_u(ref_id)
+            new_refs = inviter[5] + 1
+            upd(ref_id, "refs", new_refs)
+            upd(ref_id, "coins", inviter[2] + 100)
+            if new_refs >= 1000: upd(ref_id, "is_vip", 1)
+
+    await m.answer(f"Welcome to EarnTON! 💎\n\n💰 Coins: {u[2]}\n💎 TON: {u[3]:.4f}", reply_markup=main_kb(u[9]))
+
+@dp.callback_query(F.data == "daily")
+async def daily_bonus(c: types.CallbackQuery):
+    u = get_u(c.from_user.id)
+    now = datetime.datetime.now()
+    last_str, streak = u[7], u[8]
+    
+    if last_str:
+        last = datetime.datetime.fromisoformat(last_str)
+        diff = (now - last).days
+        if diff < 1:
+            await c.answer("Come back tomorrow!", show_alert=True)
+            return
+        streak = streak + 1 if diff == 1 else 1
+    else: streak = 1
+    
+    bonus = 200 if streak >= 2 else 100
+    upd(c.from_user.id, "coins", u[2] + bonus)
+    upd(c.from_user.id, "last_bonus", now.isoformat())
+    upd(c.from_user.id, "streak", streak)
+    await c.answer(f"Daily Bonus: +{bonus} Coins!", show_alert=True)
+
+@dp.callback_query(F.data == "spin")
+async def handle_spin(c: types.CallbackQuery):
+    u = get_u(c.from_user.id)
+    res = 500 if random.random() < 0.20 else 100
+    upd(c.from_user.id, "coins", u[2] + res)
+    await c.message.answer(f"🎡 Result: {res} Coins added!")
+
+@dp.callback_query(F.data == "tasks")
+async def handle_tasks(c: types.CallbackQuery):
+    u = get_u(c.from_user.id)
+    is_sub = True
+    for ch in CHANNELS:
+        try:
+            m = await bot.get_chat_member(ch, c.from_user.id)
+            if m.status in ['left', 'kicked']: is_sub = False
+        except: is_sub = False
+    
+    pay = 200 if u[4] else 100
+    if is_sub:
+        upd(c.from_user.id, "coins", u[2] + pay)
+        await c.answer(f"+{pay} Coins", show_alert=True)
+    else:
+        upd(c.from_user.id, "coins", u[2] - pay)
+        await c.answer("Not subscribed! Penalty applied.", show_alert=True)
+
+@dp.callback_query(F.data == "exchange")
+async def handle_exchange(c: types.CallbackQuery):
+    u = get_u(c.from_user.id)
+    if u[2] < 1000:
+        await c.answer("Min 1000 Coins needed!", show_alert=True)
+        return
+    ton_gain = (u[2] // 1000) * 0.001
+    upd(c.from_user.id, "coins", u[2] % 1000)
+    upd(c.from_user.id, "ton_balance", u[3] + ton_gain)
+    await c.answer(f"Exchanged! +{ton_gain:.4f} TON", show_alert=True)
+
+@dp.callback_query(F.data == "wallet")
+async def handle_wallet(c: types.CallbackQuery):
+    u = get_u(c.from_user.id)
+    min_w = 0.1 if u[4] else 3.0
+    txt = f"🏦 Wallet\n\n💰 Coins: {u[2]}\n💎 TON: {u[3]:.4f}\nMin: {min_w} TON"
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Withdraw TON 📤", callback_data="withdraw_now")]])
+    await c.message.edit_text(txt, reply_markup=kb)
+
+@dp.callback_query(F.data == "withdraw_now")
+async def start_withdraw(c: types.CallbackQuery, state: FSMContext):
+    u = get_u(c.from_user.id)
+    min_w = 0.1 if u[4] else 3.0
+    if u[3] < min_w:
+        await c.answer(f"Min: {min_w} TON", show_alert=True)
+        return
+    await c.message.answer("Send your TON Address:")
+    await state.set_state(WithdrawState.waiting_for_address)
+
+@dp.message(WithdrawState.waiting_for_address)
+async def proc_addr(m: types.Message, state: FSMContext):
+    await state.update_data(address=m.text)
+    await m.answer("How much TON to withdraw?")
+    await state.set_state(WithdrawState.waiting_for_amount)
+
+@dp.message(WithdrawState.waiting_for_amount)
+async def proc_am(m: types.Message, state: FSMContext):
+    u = get_u(m.from_user.id)
+    try:
+        amt = float(m.text)
+        if amt > u[3] or amt <= 0: raise ValueError
+        d = await state.get_data()
+        upd(m.from_user.id, "ton_balance", u[3] - amt)
+        await state.clear()
+        await m.answer(f"✅ Request for {amt} TON sent!")
+        await bot.send_message(ADMIN_ID, f"🔔 WITHDRAW!\nUser: @{m.from_user.username}\nAmount: {amt}\nAddr: `{d['address']}`", parse_mode="Markdown")
+    except: await m.answer("Invalid amount!")
+
+async def main():
+    print("EarnTON LIVE! 🚀")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
